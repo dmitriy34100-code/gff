@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>GBS Market 2026 - Smart Scanner</title>
+    <script src="https://cdn.jsdelivr.net"></script>
+    <style>
+        body { font-family: 'Segoe UI', sans-serif; background: #1a1a1a; color: white; display: flex; justify-content: center; margin: 0; }
+        .screen { display: none; width: 100%; max-width: 500px; background: #f5f6fa; color: #2f3640; min-height: 100vh; padding: 20px; box-sizing: border-box; }
+        .active { display: flex; flex-direction: column; }
+        h1 { text-align: center; color: #273c75; font-size: 24px; margin-bottom: 20px; }
+        
+        /* Видео контейнер */
+        #video-container { width: 100%; height: 200px; background: #000; border-radius: 12px; overflow: hidden; position: relative; border: 4px solid #4073ff; margin-bottom: 15px; }
+        video { width: 100%; height: 100%; object-fit: cover; }
+        .scanner-line { position: absolute; top: 50%; left: 0; width: 100%; height: 2px; background: #ff4757; box-shadow: 0 0 15px #ff4757; animation: scan 2s infinite linear; }
+        @keyframes scan { 0% { top: 10%; } 50% { top: 90%; } 100% { top: 10%; } }
+
+        .btn { width: 100%; padding: 18px; margin: 10px 0; border: none; border-radius: 8px; font-size: 17px; cursor: pointer; font-weight: bold; transition: 0.2s; }
+        .btn-primary { background: #4073ff; color: white; }
+        .btn-success { background: #2ed573; color: white; }
+        .btn-secondary { background: #a4b0be; color: white; }
+        
+        input { width: 100%; padding: 15px; margin: 8px 0; border: 2px solid #dcdde1; border-radius: 6px; box-sizing: border-box; font-size: 18px; }
+        .status { text-align: center; font-size: 13px; font-weight: bold; color: #2f3542; height: 20px; margin-bottom: 10px; }
+        
+        .receipt { background: #fff; color: #2f3542; padding: 15px; border: 2px dashed #ced6e0; height: 150px; overflow-y: auto; font-family: 'Courier New', monospace; margin-top: 10px; }
+        .total-box { font-size: 30px; text-align: right; margin: 10px 0; font-weight: bold; color: #eb4d4b; }
+    </style>
+</head>
+<body>
+
+    <!-- МЕНЮ -->
+    <div id="screen-menu" class="screen active">
+        <h1>🛒 GBS MARKET 2026</h1>
+        <button class="btn btn-primary" onclick="nav('screen-add')">1. ДОБАВИТЬ ТОВАР</button>
+        <button class="btn btn-success" onclick="nav('screen-cashier')">2. НАЧАТЬ ПРОБИВАТЬ</button>
+    </div>
+
+    <!-- ДОБАВЛЕНИЕ ТОВАРА -->
+    <div id="screen-add" class="screen">
+        <h1>НОВЫЙ ТОВАР</h1>
+        <div id="video-add-container" class="video-box"></div> <!-- Контейнер для камеры переедет сюда -->
+        <div id="add-status" class="status">Наведите на штрих-код 13 цифр</div>
+        
+        <input type="text" id="add-code" placeholder="Код товара (13 цифр)" maxlength="13">
+        <input type="text" id="add-name" placeholder="Название товара">
+        <input type="number" id="add-price" placeholder="Цена (руб)">
+        
+        <button class="btn btn-success" onclick="saveProduct()">СОХРАНИТЬ</button>
+        <button class="btn btn-secondary" onclick="stopCamera(); nav('screen-menu')">НАЗАД</button>
+    </div>
+
+    <!-- КАССА -->
+    <div id="screen-cashier" class="screen">
+        <h1>КАССА</h1>
+        <div id="video-cash-container" class="video-box"></div>
+        <div id="cash-status" class="status">Ожидание сканирования...</div>
+        
+        <div class="receipt" id="receipt-list">Чек пуст</div>
+        <div class="total-box" id="total-val">0 ₽</div>
+        
+        <input type="text" id="manual-code" placeholder="Ввести код вручную" maxlength="13" onkeypress="checkManual(event)">
+        
+        <div style="text-align:center; font-size:14px; background:#dfe4ea; padding:10px; border-radius:5px;">
+            F3: КАРТА | F4: НАЛИЧНЫЕ
+        </div>
+        <button class="btn btn-secondary" onclick="stopCamera(); nav('screen-menu')">ВЫХОД</button>
+    </div>
+
+    <!-- Общий скрытый контейнер для видео -->
+    <div id="shared-video-root" style="display:none;">
+        <div id="video-container">
+            <video id="video" playsinline></video>
+            <div class="scanner-line"></div>
+        </div>
+    </div>
+    <canvas id="ocr-canvas" style="display:none;"></canvas>
+
+    <script>
+        let products = {}; 
+        let cart = [];     
+        let stream = null;
+        let scanInterval = null;
+        let currentMode = ''; // 'add' или 'cash'
+
+        function nav(id) {
+            document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+            const target = document.getElementById(id);
+            target.classList.add('active');
+
+            if(id === 'screen-add') startCamera('add');
+            if(id === 'screen-cashier') startCamera('cash');
+        }
+
+        async function startCamera(mode) {
+            currentMode = mode;
+            const containerId = mode === 'add' ? 'video-add-container' : 'video-cash-container';
+            const root = document.getElementById('shared-video-root');
+            document.getElementById(containerId).appendChild(root.children[0]);
+            root.style.display = 'block';
+
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { facingMode: "environment", width: { ideal: 1280 } } 
+                });
+                const v = document.getElementById('video');
+                v.srcObject = stream;
+                v.play();
+
+                scanInterval = setInterval(async () => {
+                    const canvas = document.getElementById('ocr-canvas');
+                    const video = document.getElementById('video');
+                    const ctx = canvas.getContext('2d');
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                    ctx.drawImage(video, 0, 0);
+
+                    const result = await Tesseract.recognize(canvas, 'eng');
+                    const found = result.data.text.match(/\d{13}/);
+                    
+                    if(found) {
+                        handleCodeFound(found[0]);
+                    }
+                }, 1500);
+            } catch (err) {
+                console.error(err);
+            }
+        }
+
+        function handleCodeFound(code) {
+            if(currentMode === 'add') {
+                document.getElementById('add-code').value = code;
+                document.getElementById('add-status').innerText = "✅ КОД СЧИТАН: " + code;
+                vibrate();
+            } else {
+                if(products[code]) {
+                    cart.push(products[code]);
+                    updateUI();
+                    document.getElementById('cash-status').innerText = "✅ " + products[code].name;
+                    vibrate();
+                } else {
+                    document.getElementById('cash-status').innerText = "❌ ТОВАР НЕ В БАЗЕ";
+                }
+            }
+        }
+
+        function stopCamera() {
+            if(stream) stream.getTracks().forEach(t => t.stop());
+            clearInterval(scanInterval);
+            const root = document.getElementById('shared-video-root');
+            const videoCont = document.getElementById('video-container');
+            if(videoCont) root.appendChild(videoCont);
+        }
+
+        function saveProduct() {
+            const c = document.getElementById('add-code').value;
+            const n = document.getElementById('add-name').value;
+            const p = document.getElementById('add-price').value;
+            if(c.length === 13 && n && p) {
+                products[c] = { name: n, price: parseFloat(p) };
+                alert("Товар сохранен!");
+                document.getElementById('add-code').value = '';
+                document.getElementById('add-name').value = '';
+                document.getElementById('add-price').value = '';
+                stopCamera();
+                nav('screen-menu');
+            } else alert("Заполните все поля (код 13 цифр)");
+        }
+
+        function checkManual(e) {
+            if(e.key === 'Enter') {
+                handleCodeFound(e.target.value);
+                e.target.value = '';
+            }
+        }
+
+        function updateUI() {
+            const list = document.getElementById('receipt-list');
+            const totalD = document.getElementById('total-val');
+            let total = cart.reduce((s, i) => s + i.price, 0);
+            list.innerHTML = cart.map(i => `<div>${i.name.padEnd(15,'.')} ${i.price}₽</div>`).join('');
+            totalD.innerText = total + " ₽";
+        }
+
+        function vibrate() { if (window.navigator.vibrate) window.navigator.vibrate(100); }
+
+        window.addEventListener('keydown', (e) => {
+            if(!document.getElementById('screen-cashier').classList.contains('active') || cart.length === 0) return;
+            const total = cart.reduce((s, i) => s + i.price, 0);
+            if(e.key === 'F3') { alert("ПРОДОЛЖИТЕ НА ТЕРМИНАЛЕ"); stopCamera(); nav('screen-menu'); }
+            if(e.key === 'F4') {
+                let cash = prompt(`К оплате ${total}₽. Наличные:`);
+                if(cash && parseFloat(cash) >= total) {
+                    alert(`КАССА ОТКРЫТА. Сдача: ${parseFloat(cash) - total}₽`);
+                    stopCamera(); nav('screen-menu');
+                }
+            }
+        });
+    </script>
+</body>
+</html>
